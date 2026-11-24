@@ -1,2 +1,1 @@
-bleak>=0.22
-keyboard>=0.13.5
+bleak>=3.0,<4

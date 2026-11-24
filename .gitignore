@@ -12,3 +12,9 @@ build/
 # misc
 .env
 *.log
+
+# runtime files written next to the program
+zwift_click_keys.json
+zwift_click_keys.log
+zwift_click_keys.log.*
+.write_probe
