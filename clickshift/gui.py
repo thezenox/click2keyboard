@@ -20,6 +20,7 @@ from typing import Deque, Optional, Tuple
 from . import __version__, keys, logsetup
 from .ble import ClickWorker, State
 from .config import Config, config_path, data_dir
+from .output import MODE_BOTH, MODE_KEYBOARD, MODE_NETWORK, ShiftRouter
 
 log = logging.getLogger(__name__)
 
@@ -101,8 +102,8 @@ class App:
         self._closing = False
         self._field_widths: dict = {}
 
-        self.sender = keys.KeySender(on_error=self._on_key_error)
-        self.sender.start()
+        self.router = ShiftRouter(config, on_key_error=self._on_key_error)
+        self.router.start()
         self.worker = ClickWorker(config, on_shift=self._on_shift)
 
         root.title("Zwift Click → keyboard  " + __version__)
@@ -169,9 +170,26 @@ class App:
         self.link_stats = self._field(shifting, 1, 0, "Link", 20)
         self.target_win = self._field(shifting, 2, 0, "Keys go to", 56, span=3)
 
+        # --- output ---
+        output = ttk.LabelFrame(outer, text="Send shifts via", padding=8)
+        output.grid(row=4, column=0, sticky="ew", pady=4)
+        output.columnconfigure(3, weight=1)
+        self.mode_var = tk.StringVar(value=self.cfg.output_mode)
+        for col, (mode, label) in enumerate((
+            (MODE_KEYBOARD, "Keyboard"),
+            (MODE_NETWORK, "Network"),
+            (MODE_BOTH, "Both"),
+        )):
+            ttk.Radiobutton(output, text=label, value=mode,
+                            variable=self.mode_var).grid(
+                row=0, column=col, sticky="w", padx=(6, 14), pady=3)
+        self.mode_var.trace_add("write", lambda *_: self._apply_settings())
+        self.net_status = self._field(output, 1, 0, "Network", 58, span=3)
+        self.net_peer = self._field(output, 2, 0, "App", 58, span=3)
+
         # --- mapping ---
         mapping = ttk.LabelFrame(outer, text="Key mapping", padding=8)
-        mapping.grid(row=4, column=0, sticky="ew", pady=4)
+        mapping.grid(row=5, column=0, sticky="ew", pady=4)
         for col in (1, 3):
             mapping.columnconfigure(col, weight=1)
 
@@ -210,7 +228,7 @@ class App:
 
         # --- buttons ---
         buttons = ttk.Frame(outer)
-        buttons.grid(row=5, column=0, sticky="ew", pady=(10, 4))
+        buttons.grid(row=6, column=0, sticky="ew", pady=(10, 4))
         self.connect_btn = ttk.Button(buttons, text="Disconnect",
                                       command=self._toggle_connect, width=13)
         self.connect_btn.pack(side="left")
@@ -223,8 +241,8 @@ class App:
 
         # --- log ---
         log_frame = ttk.LabelFrame(outer, text="Log", padding=6)
-        log_frame.grid(row=6, column=0, sticky="nsew", pady=4)
-        outer.rowconfigure(6, weight=1)
+        log_frame.grid(row=7, column=0, sticky="nsew", pady=4)
+        outer.rowconfigure(7, weight=1)
         log_frame.rowconfigure(0, weight=1)
         log_frame.columnconfigure(0, weight=1)
         self.log_text = tk.Text(log_frame, height=10, wrap="none", state="disabled",
@@ -280,8 +298,7 @@ class App:
 
     def _on_shift(self, direction: str) -> None:
         """Called on the BLE thread; must not block."""
-        key = self.cfg.up_key if direction == "up" else self.cfg.down_key
-        self.sender.tap(key, self.cfg.hold_ms)
+        self.router.shift(direction)
 
     def _on_key_error(self, exc: Exception) -> None:
         self._last_key_error = str(exc)
@@ -297,11 +314,13 @@ class App:
         candidate.down_key = self.down_var.get()
         candidate.fire_on = self.fire_var.get()
         candidate.hold_ms = hold
+        candidate.output_mode = self.mode_var.get()
         candidate.validated()
         if vars(candidate) == vars(self.cfg):
             return
         self.cfg = candidate
         self.worker.apply_config(candidate)
+        self.router.apply_config(candidate)
         candidate.save()
 
     def _toggle_connect(self) -> None:
@@ -309,10 +328,8 @@ class App:
         self.worker.set_enabled(not running)
 
     def _test_keys(self) -> None:
-        """Send both mapped keys, so the target app can be checked without the Click."""
-        log.info("test: sending %r then %r", self.cfg.up_key, self.cfg.down_key)
-        self.sender.tap(self.cfg.up_key, self.cfg.hold_ms)
-        self.sender.tap(self.cfg.down_key, self.cfg.hold_ms)
+        """Fire one shift each way, to check the receiving end without the Click."""
+        self.router.test()
 
     def _open_log_folder(self) -> None:
         target = str((self.log_file.parent if self.log_file else data_dir()))
@@ -365,15 +382,47 @@ class App:
         self._set(self.link_stats, "%s / %s" % (
             _plural(snap.connects, "connect"), _plural(snap.drops, "drop")))
 
-        title = keys.foreground_window_title()
-        process = keys.foreground_process_name()
-        if not title:
-            self._set(self.target_win, "-")
-        elif title == self.root.title():
-            self._set(self.target_win,
-                      "this window — click your training app to focus it")
+        # Keep the Device Status we would report to a connected app honest.
+        self.router.set_device_status(snap.battery, live)
+
+        out = self.router.snapshot()
+        if not self.router.uses_keyboard():
+            self._set(self.target_win, "not used in this mode")
         else:
-            self._set(self.target_win, "%s  (%s)" % (title, process or "?"))
+            title = keys.foreground_window_title()
+            process = keys.foreground_process_name()
+            if not title:
+                self._set(self.target_win, "-")
+            elif title == self.root.title():
+                self._set(self.target_win,
+                          "this window — click your training app to focus it")
+            else:
+                self._set(self.target_win, "%s  (%s)" % (title, process or "?"))
+
+        net = out.network
+        if not self.router.uses_network():
+            self._set(self.net_status, "off")
+            self._set(self.net_peer, "-")
+        elif net.error:
+            self._set(self.net_status, "error: " + net.error)
+            self._set(self.net_peer, "-")
+        elif not net.running:
+            self._set(self.net_status, "starting…")
+            self._set(self.net_peer, "-")
+        else:
+            self._set(self.net_status, "%s:%d  as “%s”" % (
+                net.address, net.port, net.name))
+            if not net.clients:
+                self._set(self.net_peer,
+                          "waiting — pair “%s” in your training app"
+                          % net.name)
+            elif not net.subscribed:
+                self._set(self.net_peer,
+                          "%s connected, not subscribed yet" % net.peer)
+            else:
+                self._set(self.net_peer, "%s — %s, %d sent" % (
+                    net.peer, net.app_info or "subscribed",
+                    net.notifications_sent))
 
         running = snap.state not in (State.IDLE, State.STOPPED)
         self.connect_btn.configure(text="Disconnect" if running else "Connect")
@@ -409,7 +458,7 @@ class App:
         except Exception:  # noqa: BLE001
             log.exception("could not save settings")
         self.worker.stop()
-        self.sender.stop()
+        self.router.stop()
         try:
             self.root.destroy()
         except tk.TclError:

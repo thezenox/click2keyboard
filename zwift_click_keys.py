@@ -19,6 +19,7 @@ import time
 from clickshift import __version__, keys, logsetup
 from clickshift.ble import ClickWorker, State
 from clickshift.config import Config, data_dir
+from clickshift.output import MODES, ShiftRouter
 
 log = logging.getLogger("zwift-click")
 
@@ -37,6 +38,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--hold", type=int, metavar="MS",
         help="how long to hold the key down, in ms (default: 50)",
+    )
+    parser.add_argument(
+        "--output", choices=list(MODES),
+        help="send shifts as key presses, over the network (OpenBikeControl "
+             "via WFTNP, ignores window focus), or both (default: keyboard)",
+    )
+    parser.add_argument(
+        "--port", type=int, help="TCP port for the network output (default: 36866)"
     )
     parser.add_argument(
         "--list-keys", action="store_true", help="print the known key names and exit"
@@ -66,6 +75,10 @@ def main() -> int:
         config.fire_on = args.on
     if args.hold is not None:
         config.hold_ms = args.hold
+    if args.output:
+        config.output_mode = args.output
+    if args.port is not None:
+        config.network_port = args.port
     if args.verbose:
         config.log_level = "DEBUG"
     config.auto_connect = True
@@ -73,18 +86,15 @@ def main() -> int:
 
     log_file = logsetup.setup(data_dir(), config.log_level)
 
-    sender = keys.KeySender()
-    sender.start()
+    router = ShiftRouter(config)
+    router.start()
+    worker = ClickWorker(config, on_shift=router.shift)
 
-    def on_shift(direction: str) -> None:
-        key = config.up_key if direction == "up" else config.down_key
-        sender.tap(key, config.hold_ms)
-
-    worker = ClickWorker(config, on_shift=on_shift)
-
-    log.info("Zwift Click keyboard shifter %s", __version__)
-    log.info("mapping: + -> %r, - -> %r (hold %d ms, on %s)",
-             config.up_key, config.down_key, config.hold_ms, config.fire_on)
+    log.info("Zwift Click shifter %s", __version__)
+    log.info("output: %s", config.output_mode)
+    if router.uses_keyboard():
+        log.info("mapping: + -> %r, - -> %r (hold %d ms, on %s)",
+                 config.up_key, config.down_key, config.hold_ms, config.fire_on)
     if log_file:
         log.info("log file: %s", log_file)
     log.info("Ctrl-C to quit")
@@ -104,7 +114,7 @@ def main() -> int:
         log.info("bye")
     finally:
         worker.stop()
-        sender.stop()
+        router.stop()
     return 0
 
 

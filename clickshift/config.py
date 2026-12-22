@@ -65,6 +65,21 @@ class Config:
     #: frame-sampled application can miss the keystroke entirely.
     hold_ms: int = 50
 
+    # --- where shifts go ---
+    #: "keyboard", "network" or "both". The network output speaks
+    #: OpenBikeControl over WFTNP and does not depend on window focus.
+    output_mode: str = "keyboard"
+    network_port: int = 36866
+    #: The name the training app shows in its device list.
+    network_device_name: str = "Zwift Click Bridge"
+    #: Advertised in the mDNS TXT record. The reverse-engineered spec describes
+    #: this as 16-bit UUIDs, but OpenBikeControl's service is a 128-bit one, so
+    #: the correct spelling is not certain -- hence a setting. Try the bare
+    #: 128-bit UUID first; "0x1826" would claim to be an FTMS trainer instead.
+    network_service_uuids: str = "d273f680-d548-419d-b9d1-fa0472345229"
+    network_serial: str = "ZCB-0001"
+    network_mac: str = "00:00:00:00:00:01"
+
     # --- device ---
     #: Substring matched against the advertised device name.
     name_filter: str = "Zwift Click"
@@ -115,8 +130,21 @@ class Config:
                 log.warning("%s=%r is not a known key, using %r", name, value, fallback)
                 setattr(self, name, fallback)
 
+        from .output import MODES
+
         if self.fire_on not in ("press", "release"):
             self.fire_on = "press"
+        if self.output_mode not in MODES:
+            log.warning("output_mode=%r is not one of %s, using 'keyboard'",
+                        self.output_mode, ", ".join(MODES))
+            self.output_mode = "keyboard"
+        self.network_port = int(min(max(int(self.network_port), 1), 65535))
+        self.network_device_name = (
+            str(self.network_device_name).strip() or "Zwift Click Bridge"
+        )
+        self.network_service_uuids = str(self.network_service_uuids).strip()
+        self.network_serial = str(self.network_serial).strip() or "ZCB-0001"
+        self.network_mac = str(self.network_mac).strip() or "00:00:00:00:00:01"
         self.hold_ms = int(min(max(int(self.hold_ms), 1), 1000))
         self.keepalive_interval = min(max(float(self.keepalive_interval), 0.5), 30.0)
         self.keepalive_failures = int(min(max(int(self.keepalive_failures), 1), 20))
